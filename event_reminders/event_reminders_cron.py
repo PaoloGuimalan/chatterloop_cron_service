@@ -35,13 +35,15 @@ LOCK_SERIES = f"""
         COALESCE(occurrence.time_zone_override, s.time_zone),
         COALESCE(host.name, NULLIF(TRIM(CONCAT_WS(' ', organizer.first_name, organizer.last_name)), '')),
         COALESCE(NULLIF(TRIM(CASE WHEN occurrence.override_venue THEN occurrence.venue_label_override
-            ELSE s.venue_label END), ''), venue.name),
+            ELSE s.venue_label END), ''), NULLIF(TRIM(bookmark.name), ''), venue.name),
         s.meeting_format
     FROM event_series s JOIN community_realm event ON event.id = s.realm_id AND event.type = 'event'
     LEFT JOIN event_occurrence_override occurrence ON occurrence.series_id = s.realm_id
         AND occurrence.original_local_date = s.next_reminder_slot
     LEFT JOIN map_place venue ON venue.id = CASE WHEN occurrence.override_venue THEN occurrence.place_override_id
         ELSE s.place_id END
+    LEFT JOIN map_item bookmark ON bookmark.id = CASE WHEN occurrence.override_venue THEN occurrence.map_item_override_id
+        ELSE s.map_item_id END
     LEFT JOIN community_realm host ON host.id = event.parent_id
     LEFT JOIN user_account organizer ON organizer.entity_id = event.created_by_id
     WHERE s.realm_id = %s AND s.next_reminder_at <= %s AND s.canceled_at IS NULL
