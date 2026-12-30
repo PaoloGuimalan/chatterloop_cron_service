@@ -4,6 +4,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
 import logging
+from math import ceil
 import os
 from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
@@ -29,8 +30,20 @@ LOCK_SERIES = f"""
             )
             SELECT 1 FROM ancestry
             HAVING bool_or(parent_id IS NULL) AND bool_and(is_active AND deletion_requested_at IS NULL)
-        ) AS active_scope
+        ) AS active_scope,
+        COALESCE(occurrence.title_override, s.title),
+        COALESCE(occurrence.time_zone_override, s.time_zone),
+        COALESCE(host.name, NULLIF(TRIM(CONCAT_WS(' ', organizer.first_name, organizer.last_name)), '')),
+        COALESCE(NULLIF(TRIM(CASE WHEN occurrence.override_venue THEN occurrence.venue_label_override
+            ELSE s.venue_label END), ''), venue.name),
+        s.meeting_format
     FROM event_series s JOIN community_realm event ON event.id = s.realm_id AND event.type = 'event'
+    LEFT JOIN event_occurrence_override occurrence ON occurrence.series_id = s.realm_id
+        AND occurrence.original_local_date = s.next_reminder_slot
+    LEFT JOIN map_place venue ON venue.id = CASE WHEN occurrence.override_venue THEN occurrence.place_override_id
+        ELSE s.place_id END
+    LEFT JOIN community_realm host ON host.id = event.parent_id
+    LEFT JOIN user_account organizer ON organizer.entity_id = event.created_by_id
     WHERE s.realm_id = %s AND s.next_reminder_at <= %s AND s.canceled_at IS NULL
         AND {CALENDAR_ENABLED}
     FOR UPDATE OF s SKIP LOCKED
@@ -76,12 +89,26 @@ RECIPIENTS = """
 ADVANCE = """UPDATE event_series SET next_reminder_at = %s, next_reminder_slot = %s WHERE realm_id = %s"""
 
 
-def reminder_payload(event_id, slot, starts_at, recipients):
+def reminder_payload(event_id, slot, starts_at, recipients, *, now, title, zone, host, venue, meeting_format):
+    minutes = ceil((starts_at - now).total_seconds() / 60)
+    lead = "1 hour" if minutes == 60 else f"{minutes} minute{'s' if minutes != 1 else ''}"
+    local_zone = ZoneInfo(zone)
+    local_start = starts_at.astimezone(local_zone)
+    day = ("Today" if local_start.date() == now.astimezone(local_zone).date()
+           else local_start.strftime("%a, %b ") + str(local_start.day))
+    clock = local_start.strftime("%I:%M %p").lstrip("0")
+    zone_label = zone.rsplit("/", 1)[-1].replace("_", " ")
+    body = f"{day} at {clock} ({zone_label})"
+    if host:
+        body += f" · {' '.join(host.split())}"
+    location = "Online event" if meeting_format == "online" else " ".join((venue or "").split())
+    if location:
+        body += f"\n{location}"
     return {
         "entity_ids": recipients,
         "channel": "chatterloop_activity_v2",
-        "title": "Event reminder",
-        "body": "An event on your calendar starts soon.",
+        "title": f"{' '.join(title.split())} starts in {lead}",
+        "body": body,
         "tag": f"event-{event_id}-{slot}",
         "os_rendered": True,
         "all_devices": True,
@@ -155,7 +182,7 @@ def dispatch(db, event_id, now, publish):
         series = cursor.fetchone()
         if series is None:
             return False
-        first_start, zone, repeat, weekdays, slot, active = series
+        first_start, zone, repeat, weekdays, slot, active, title, display_zone, host, venue, meeting_format = series
         first = first_start.astimezone(ZoneInfo(zone))
         cursor.execute(OVERRIDES, (event_id,))
         overrides = {day: (moved, canceled is not None) for day, moved, canceled in cursor.fetchall()}
@@ -166,7 +193,10 @@ def dispatch(db, event_id, now, publish):
                 cursor.execute(RECIPIENTS, (event_id,))
                 recipients = [row[0] for row in cursor.fetchall()]
                 if recipients:
-                    publish(reminder_payload(event_id, slot, starts_at, recipients))
+                    publish(reminder_payload(
+                        event_id, slot, starts_at, recipients, now=now, title=title,
+                        zone=display_zone, host=host, venue=venue, meeting_format=meeting_format,
+                    ))
             after = (starts_at, slot)
         next_start, next_day = next_slot(first, repeat, weekdays, overrides, now, after)
         cursor.execute(ADVANCE, (next_start - REMINDER_LEAD if next_start else None, next_day, event_id))
