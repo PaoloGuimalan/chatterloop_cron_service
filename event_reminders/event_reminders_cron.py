@@ -33,7 +33,7 @@ LOCK_SERIES = f"""
         ) AS active_scope,
         COALESCE(occurrence.title_override, s.title),
         COALESCE(occurrence.time_zone_override, s.time_zone),
-        COALESCE(host.name, NULLIF(TRIM(CONCAT_WS(' ', organizer.first_name, organizer.last_name)), '')),
+        COALESCE(identity.name, NULLIF(TRIM(CONCAT_WS(' ', organizer.first_name, organizer.last_name)), ''), organizer.username),
         COALESCE(NULLIF(TRIM(CASE WHEN occurrence.override_venue THEN occurrence.venue_label_override
             ELSE s.venue_label END), ''), NULLIF(TRIM(bookmark.name), ''), venue.name),
         s.meeting_format
@@ -44,8 +44,8 @@ LOCK_SERIES = f"""
         ELSE s.place_id END
     LEFT JOIN map_item bookmark ON bookmark.id = CASE WHEN occurrence.override_venue THEN occurrence.map_item_override_id
         ELSE s.map_item_id END
-    LEFT JOIN community_realm host ON host.id = event.parent_id
-    LEFT JOIN user_account organizer ON organizer.entity_id = event.created_by_id
+    LEFT JOIN community_realm identity ON identity.entity_id = s.host_entity_id
+    LEFT JOIN user_account organizer ON organizer.entity_id = s.host_entity_id
     WHERE s.realm_id = %s AND s.next_reminder_at <= %s AND s.canceled_at IS NULL
         AND {CALENDAR_ENABLED}
     FOR UPDATE OF s SKIP LOCKED
