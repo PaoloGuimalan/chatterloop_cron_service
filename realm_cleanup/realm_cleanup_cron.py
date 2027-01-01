@@ -10,14 +10,17 @@ BATCH_SIZE = 100
 logger = logging.getLogger(__name__)
 
 
-def reconcile(cursor, *, apply=False, publish=None):
+def reconcile(db, *, apply=False, publish=None):
     after = ''
     count = 0
     while True:
-        cursor.execute('''SELECT id, deletion_requested_at FROM community_realm
-            WHERE deletion_requested_at IS NOT NULL AND id > %s
-            ORDER BY id LIMIT %s''', (after, BATCH_SIZE))
-        rows = cursor.fetchall()
+        with db, db.cursor() as cursor:
+            # A session-wide read-only default can leak to another pool client.
+            cursor.execute('SET TRANSACTION READ ONLY')
+            cursor.execute('''SELECT id, deletion_requested_at FROM community_realm
+                WHERE deletion_requested_at IS NOT NULL AND id > %s
+                ORDER BY id LIMIT %s''', (after, BATCH_SIZE))
+            rows = cursor.fetchall()
         for realm_id, requested_at in rows:
             payload = {'realm_id': str(realm_id), 'deletion_requested_at': requested_at.isoformat()}
             if apply:
@@ -44,7 +47,6 @@ def main():
         sslmode='require', connect_timeout=30, application_name='realm-cleanup-cron')
     broker = None
     try:
-        db.set_session(readonly=True, autocommit=True)
         publish = None
         if args.apply:
             params = pika.URLParameters('{}://{}:{}@{}:{}/{}?heartbeat=60'.format(
@@ -58,8 +60,7 @@ def main():
             def publish(payload):
                 channel.basic_publish(exchange='', routing_key=QUEUE, mandatory=True,
                     body=json.dumps(payload), properties=pika.BasicProperties(delivery_mode=2, content_type='application/json'))
-        with db.cursor() as cursor:
-            count = reconcile(cursor, apply=args.apply, publish=publish)
+        count = reconcile(db, apply=args.apply, publish=publish)
         logger.info('%s %s committed deletion intents', 'Enqueued' if args.apply else 'Listed', count)
     finally:
         if broker is not None:
